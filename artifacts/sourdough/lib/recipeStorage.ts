@@ -114,7 +114,16 @@ export async function loadRunnerSlots(activeBakes: ActiveBake[]): Promise<(Activ
     const [rawSlots, rawHistory] = await Promise.all([
       AsyncStorage.getItem(slotKey), AsyncStorage.getItem(historyKey),
     ]);
-    const history = safeParse<BakeHistoryItem[]>(rawHistory, [], Array.isArray);
+    let history: BakeHistoryItem[];
+    try {
+      history = rawHistory === null ? [] : JSON.parse(rawHistory);
+    } catch {
+      throw new Error("Runner History storage is invalid.");
+    }
+    if (!Array.isArray(history) || history.some(item => !item || typeof item !== "object" ||
+      typeof item.id !== "string" || !Array.isArray(item.phases))) {
+      throw new Error("Runner History storage is invalid.");
+    }
     const pending = history.filter(item => item.userId === context.owner &&
       item.status === "completed" && item.reviewStatus !== "reviewed" && !item.outcome?.overallScore);
     const records = new Map<string, ActiveBake>();
@@ -122,7 +131,7 @@ export async function loadRunnerSlots(activeBakes: ActiveBake[]): Promise<(Activ
     pending.forEach(item => records.set(item.id, item));
 
     const saved = parseRunnerSlotIds(rawSlots);
-    const slots: RunnerSlotIds = saved ?? [null, null];
+    const slots: RunnerSlotIds = saved ? [...saved] : [null, null];
     for (let i = 0; i < 2; i++) {
       if (slots[i] && !records.has(slots[i]!)) slots[i] = null;
     }
@@ -137,7 +146,8 @@ export async function loadRunnerSlots(activeBakes: ActiveBake[]): Promise<(Activ
       }
     }
     await assertWorkspaceOperationCurrent(context);
-    if (JSON.stringify(slots) !== JSON.stringify(saved)) {
+    const changed = saved === null || JSON.stringify(slots) !== JSON.stringify(saved);
+    if (changed) {
       await AsyncStorage.setItem(slotKey, JSON.stringify(slots));
     }
     return slots.map(id => id ? records.get(id) ?? null : null);
