@@ -53,3 +53,37 @@ test("stale remote History cannot replace a locally reviewed bake", async () => 
   });
   expect(JSON.parse((await AsyncStorage.getItem(key))!)).toEqual([reviewed]);
 });
+
+test("a foreign flat-cache bake cannot replace the current owner's remote bake with the same ID", async () => {
+  await AsyncStorage.clear();
+  const owner = "current-owner";
+  const foreign = {
+    id: "shared-bake-id", userId: "another-owner", recipeId: "foreign-recipe",
+    recipeName: "Foreign Loaf", startedAt: 100, completedAt: 200, savedAt: 300,
+    status: "completed", reviewStatus: "reviewed", notes: "foreign notes",
+    outcome: { overallScore: 1, defects: [], reflectionNotes: "foreign review" },
+    phases: [{ key: "baking", name: "Baking", startedAt: 100, completedAt: 200,
+      ingredients: [], instructions: [], readings: [] }],
+  };
+  await AsyncStorage.setItem(BAKE_HISTORY_KEY, JSON.stringify([foreign]));
+  jest.spyOn(require("@/lib/auth"), "getStoredToken").mockResolvedValue(owner);
+  jest.spyOn(require("@/lib/deviceId"), "getDeviceId").mockResolvedValue("current-device");
+  jest.spyOn(api.history.feed, "list").mockResolvedValue([]);
+  jest.spyOn(api.history.bakes, "list").mockResolvedValue([{
+    ...foreign, userId: owner, recipeId: "current-recipe", recipeName: "Current Loaf",
+    deviceId: "current-device", yield_value: 1, inProgress: false,
+    notes: "current notes",
+    outcome: { overallScore: 5, defects: [], reflectionNotes: "current review" },
+  } as any]);
+  const multiSet = jest.spyOn(AsyncStorage, "multiSet");
+  render(<HistorySection />);
+  await waitFor(() => expect(multiSet).toHaveBeenCalled());
+  await waitFor(() => expect(screen.getByText(/Synced/)).toBeTruthy());
+  const flat = JSON.parse((await AsyncStorage.getItem(BAKE_HISTORY_KEY))!);
+  expect(flat).toHaveLength(1);
+  expect(flat[0]).toMatchObject({
+    id: foreign.id, userId: owner, recipeId: "current-recipe", recipeName: "Current Loaf",
+    notes: "current notes", outcome: { overallScore: 5, reflectionNotes: "current review" },
+  });
+  expect(screen.queryByText("Foreign Loaf")).toBeNull();
+});

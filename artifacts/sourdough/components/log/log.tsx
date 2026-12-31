@@ -395,7 +395,9 @@ export function HistorySection() {
 
       const flatLocalBakes: BakeHistoryEntry[] = localBakeRaw ? JSON.parse(localBakeRaw) : [];
       const ownerLocalBakes: BakeHistoryEntry[] = ownerBakeRaw ? JSON.parse(ownerBakeRaw) : [];
-      const localBakes = [...ownerLocalBakes, ...flatLocalBakes.filter(b => !ownerLocalBakes.some(o => o.id === b.id))];
+      const localBakes = [...ownerLocalBakes, ...flatLocalBakes]
+        .filter(isOwnerMatch)
+        .filter((b, index, owned) => owned.findIndex(candidate => candidate.id === b.id) === index);
       const supabaseBakeIds = new Set(apiMapped.map(b => b.id));
 
       // Owner-scoped local reviews remain authoritative while cloud responses catch up.
