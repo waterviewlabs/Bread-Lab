@@ -203,4 +203,49 @@ describe("Issue #69 — Bake Reset vs History Archival Suite", () => {
     expect(JSON.parse((await AsyncStorage.getItem(activeKey))!)).toEqual([bake]);
   });
 
+  it("normal final-phase handoff archives only a bake with every phase completed", async () => {
+    const bake: ActiveBake = {
+      id: "two-phase-handoff", userId: "anonymous", recipeId: "recipe",
+      recipeName: "Two-phase loaf", startedAt: 10, status: "active",
+      phases: [
+        { key: "mixing", name: "Mixing", startedAt: 11, completedAt: 12, ingredients: [], instructions: [], readings: [] },
+        { key: "baking", name: "Baking", startedAt: 13, ingredients: [], instructions: [], readings: [] },
+      ],
+    };
+    const activeKey = getOwnerStorageKey(BAKE_KEY, "anonymous");
+    const historyKey = getOwnerStorageKey(BAKE_HISTORY_KEY, "anonymous");
+    await AsyncStorage.setItem(activeKey, JSON.stringify([bake]));
+    const callbacks = { reportSyncStart: jest.fn(), reportSyncSuccess: jest.fn(), reportSyncFailure: jest.fn() };
+    jest.spyOn(api.history.bakes, "upsert").mockRejectedValue(new Error("offline"));
+
+    const result = await completeBakePhaseHandoff(bake, "baking", callbacks);
+    expect(result.handedOff).toBe(true);
+    expect(result.bake.phases.every(phase => !!phase.completedAt)).toBe(true);
+    const archived = JSON.parse((await AsyncStorage.getItem(historyKey))!);
+    expect(archived).toHaveLength(1);
+    expect(archived[0]).toMatchObject({ id: bake.id, status: "completed", reviewStatus: "awaiting_review" });
+    expect(archived[0].phases).toEqual(result.bake.phases);
+    expect(archived[0].phases.every((phase: any) => !!phase.completedAt)).toBe(true);
+    expect(JSON.parse((await AsyncStorage.getItem(activeKey))!)).toEqual([]);
+    expect((await loadRunnerSlots([]))[0]?.id).toBe(bake.id);
+  });
+
+  it("does not hand off when another phase is incomplete", async () => {
+    const bake: ActiveBake = {
+      id: "unfinished-earlier-phase", userId: "anonymous", recipeId: "recipe",
+      recipeName: "Two-phase loaf", startedAt: 10, status: "active",
+      phases: [
+        { key: "mixing", name: "Mixing", startedAt: 11, ingredients: [], instructions: [], readings: [] },
+        { key: "baking", name: "Baking", startedAt: 13, ingredients: [], instructions: [], readings: [] },
+      ],
+    };
+    const callbacks = { reportSyncStart: jest.fn(), reportSyncSuccess: jest.fn(), reportSyncFailure: jest.fn() };
+    const result = await completeBakePhaseHandoff(bake, "baking", callbacks);
+    expect(result.handedOff).toBe(false);
+    expect(result.bake.phases[0].completedAt).toBeUndefined();
+    expect(result.bake.phases[1].completedAt).toEqual(expect.any(Number));
+    expect(await AsyncStorage.getItem(getOwnerStorageKey(BAKE_HISTORY_KEY, "anonymous"))).toBeNull();
+    expect(JSON.parse((await AsyncStorage.getItem(getOwnerStorageKey(BAKE_KEY, "anonymous")))!)[0].id).toBe(bake.id);
+    expect(callbacks.reportSyncStart).not.toHaveBeenCalled();
+  });
 });

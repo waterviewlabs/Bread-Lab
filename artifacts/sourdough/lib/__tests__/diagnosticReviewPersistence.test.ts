@@ -1,6 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { api } from "../api";
-import { archiveBakeWithDiagnostics, loadBakeForReview, loadRunnerSlots, updateBakeOutcomeInHistory, writeBakeLocal, writeBakesLocal } from "../recipeStorage";
+import { archiveBakeWithDiagnostics, completeBakePhaseHandoff, loadBakeForReview, loadRunnerSlots, updateBakeOutcomeInHistory, writeBakeLocal, writeBakesLocal } from "../recipeStorage";
 import { APP_STORAGE_KEYS, getOwnerStorageKey } from "../storageUtils";
 import { BAKE_KEY, BAKE_SLOTS_KEY } from "../recipeTypes";
 
@@ -197,5 +197,45 @@ describe("Diagnostic review persistence", () => {
     expect(JSON.parse((await AsyncStorage.getItem(historyKey))!)[0]).toMatchObject({
       id: bakeId, reviewStatus: "awaiting_review", outcome: {},
     });
+  });
+  it("retries an authenticated offline handoff in place, then reviews the same History record", async () => {
+    const active = {
+      ...bake, status: "active", completedAt: undefined, savedAt: undefined,
+      phases: [{ ...bake.phases[0], key: "baking", startedAt: bake.startedAt, completedAt: undefined,
+        ingredients: [], instructions: [] }],
+    };
+    const activeKey = getOwnerStorageKey(BAKE_KEY, owner);
+    const historyKey = getOwnerStorageKey(APP_STORAGE_KEYS.BAKE_HISTORY, owner);
+    const slotKey = getOwnerStorageKey(BAKE_SLOTS_KEY, owner);
+    await AsyncStorage.setItem(activeKey, JSON.stringify([active]));
+    let remote: any = null;
+    const upsert = jest.spyOn(api.history.bakes, "upsert")
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementation(async (body: any) => {
+        remote = body;
+        return body;
+      });
+    jest.spyOn(api.history.bakes, "list").mockImplementation(async () => remote ? [remote] : []);
+    const callbacks = { reportSyncStart: jest.fn(), reportSyncSuccess: jest.fn(), reportSyncFailure: jest.fn() };
+
+    const first = await completeBakePhaseHandoff(active as any, "baking", callbacks);
+    expect(first.handedOff).toBe(true);
+    expect(callbacks.reportSyncFailure).toHaveBeenCalledTimes(1);
+    expect(JSON.parse((await AsyncStorage.getItem(activeKey))!)).toEqual([]);
+    expect((await loadRunnerSlots([]))[0]?.id).toBe(bakeId);
+    expect(upsert).toHaveBeenCalledTimes(1);
+    await expect(updateBakeOutcomeInHistory(bakeId, outcome)).rejects.toThrow(/not available for review/);
+    expect(JSON.parse((await AsyncStorage.getItem(slotKey))!)).toEqual([bakeId, null]);
+
+    const retry = await completeBakePhaseHandoff(active as any, "baking", callbacks);
+    expect(retry.handedOff).toBe(true);
+    expect(retry.bake.id).toBe(first.bake.id);
+    expect(retry.bake.completedAt).toBe(first.bake.completedAt);
+    expect(upsert).toHaveBeenCalledTimes(2);
+    await updateBakeOutcomeInHistory(bakeId, outcome);
+    const history = JSON.parse((await AsyncStorage.getItem(historyKey))!);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ id: bakeId, reviewStatus: "reviewed", outcome });
+    expect(JSON.parse((await AsyncStorage.getItem(slotKey))!)).toEqual([null, null]);
   });
 });
