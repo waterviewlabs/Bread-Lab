@@ -1,6 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { api } from "../api";
-import { loadRunnerSlots, updateBakeOutcomeInHistory, writeBakeLocal, writeBakesLocal } from "../recipeStorage";
+import { archiveBakeWithDiagnostics, loadBakeForReview, loadRunnerSlots, updateBakeOutcomeInHistory, writeBakeLocal, writeBakesLocal } from "../recipeStorage";
 import { APP_STORAGE_KEYS, getOwnerStorageKey } from "../storageUtils";
 import { BAKE_KEY, BAKE_SLOTS_KEY } from "../recipeTypes";
 
@@ -170,5 +170,32 @@ describe("Diagnostic review persistence", () => {
       expect(await AsyncStorage.getItem(historyKey)).toBeNull();
     }
     expect(upsert).not.toHaveBeenCalled();
+  });
+
+  it("keeps an authenticated pending slot when its completed bake never reached the remote archive", async () => {
+    const completed = {
+      ...bake,
+      reviewStatus: "awaiting_review" as const,
+      phases: [{ ...bake.phases[0], startedAt: bake.startedAt, completedAt: bake.completedAt,
+        ingredients: [], instructions: [], readings: bake.phases[0].readings }],
+    };
+    const historyKey = getOwnerStorageKey(APP_STORAGE_KEYS.BAKE_HISTORY, owner);
+    const slotKey = getOwnerStorageKey(BAKE_SLOTS_KEY, owner);
+    const upsert = jest.spyOn(api.history.bakes, "upsert").mockRejectedValue(new Error("offline"));
+    const list = jest.spyOn(api.history.bakes, "list").mockResolvedValue([]);
+    const callbacks = { reportSyncStart: jest.fn(), reportSyncSuccess: jest.fn(), reportSyncFailure: jest.fn() };
+
+    await archiveBakeWithDiagnostics(completed as any, callbacks);
+    expect(callbacks.reportSyncFailure).toHaveBeenCalledTimes(1);
+    expect((await loadBakeForReview(bakeId)).id).toBe(bakeId);
+    expect((await loadRunnerSlots([])).map(item => item?.id)).toEqual([bakeId, undefined]);
+
+    await expect(updateBakeOutcomeInHistory(bakeId, outcome)).rejects.toThrow(/not available for review/);
+    expect(list).toHaveBeenCalledWith("review-device", owner);
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(JSON.parse((await AsyncStorage.getItem(slotKey))!)).toEqual([bakeId, null]);
+    expect(JSON.parse((await AsyncStorage.getItem(historyKey))!)[0]).toMatchObject({
+      id: bakeId, reviewStatus: "awaiting_review", outcome: {},
+    });
   });
 });
