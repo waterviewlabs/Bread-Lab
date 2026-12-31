@@ -95,6 +95,8 @@ interface BakeHistoryEntry {
     foldCount?: number;
   }[];
   outcome?: BakeOutcome;
+  reviewStatus?: 'awaiting_review' | 'reviewed';
+  reviewSyncPending?: boolean;
 }
 
 interface PeakData {
@@ -396,7 +398,7 @@ export function HistorySection() {
       const localBakes = [...ownerLocalBakes, ...flatLocalBakes.filter(b => !ownerLocalBakes.some(o => o.id === b.id))];
       const supabaseBakeIds = new Set(apiMapped.map(b => b.id));
 
-      // SMART MERGE: Preserve local outcome if API version is missing it (sync lag)
+      // Owner-scoped local reviews remain authoritative while cloud responses catch up.
       const mergedBakes = apiMapped.map(apiBake => {
         const local = localBakes.find(lb => lb.id === apiBake.id);
         const remote = apiBakes.find(b => b.id === apiBake.id);
@@ -410,8 +412,8 @@ export function HistorySection() {
             ? local.notes
             : apiBake.notes;
         let winner = "remote";
-        if (local?.outcome && !apiBake.outcome) {
-          winner = "local_outcome_preserved";
+        if (local?.reviewStatus === "reviewed" || (local?.outcome && !apiBake.outcome)) {
+          winner = "local_review_preserved";
         }
         console.log("[BAKE_NOTES_TRACE]", {
           stage: "LOG_MERGE",
@@ -431,6 +433,9 @@ export function HistorySection() {
           localOutcomePresent,
           winner,
         });
+        if (local?.reviewStatus === "reviewed") {
+          return { ...apiBake, ...local, notes: local.notes ?? notes, outcome: local.outcome ?? apiBake.outcome };
+        }
         if (local?.outcome && !apiBake.outcome) {
           return { ...apiBake, notes, outcome: local.outcome };
         }

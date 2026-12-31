@@ -871,6 +871,11 @@ export async function loadAll(): Promise<{
 
   await assertWorkspaceOperationCurrent(context);
 
+  if (token) {
+    void syncPendingBakeReviews().catch(error =>
+      console.warn("[recipeStorage] Reviewed bake sync deferred", error)
+    );
+  }
   return { recipes, bakes, bake: bakes[0] || null };
 }
 
@@ -1232,6 +1237,7 @@ export async function archiveBakeWithDiagnostics(
       outcome: historyItem!.outcome,
       notes: historyItem!.notes,
       estimatorState: historyItem!.estimatorState,
+      bulkCheckInHistory: historyItem!.bulkCheckInHistory,
       phases: historyItem!.phases as any,
       inProgress: false,
     });
@@ -1315,123 +1321,135 @@ export async function loadBakeForReview(bakeId: string): Promise<BakeHistoryItem
 }
 
 export async function updateBakeOutcomeInHistory(
-    bakeId: string,
-    outcome: BakeOutcome
+  bakeId: string,
+  outcome: BakeOutcome
 ): Promise<void> {
-    const owner = await resolveOwner();
-    const bakeHistoryKey = getOwnerStorageKey(BAKE_HISTORY_KEY, owner);
-    const bakeKey = getOwnerStorageKey(BAKE_KEY, owner);
+  const context = await getWorkspaceIdentity();
+  const owner = context.owner;
+  const historyKey = getOwnerStorageKey(BAKE_HISTORY_KEY, owner);
+  const slotKey = getOwnerStorageKey(BAKE_SLOTS_KEY, owner);
 
-    return storageMutex.run(async () => {
-        try {
-            const flatHistoryKey = BAKE_HISTORY_KEY;
-            const [storedHistory, storedFlatHistory, storedActive] = await Promise.all([
-                AsyncStorage.getItem(bakeHistoryKey),
-                AsyncStorage.getItem(flatHistoryKey),
-                AsyncStorage.getItem(bakeKey),
-            ]);
-            const history = safeParse<ActiveBake[]>(storedHistory, [], Array.isArray);
-            const flatHistory = safeParse<ActiveBake[]>(storedFlatHistory, [], Array.isArray);
-            const activeBakes = safeParse<ActiveBake[]>(storedActive, [], Array.isArray);
+  await storageMutex.run(async () => {
+    await assertWorkspaceOperationCurrent(context);
+    const [scopedRaw, flatRaw, activeRaw, slotRaw] = await Promise.all([
+      AsyncStorage.getItem(historyKey),
+      AsyncStorage.getItem(BAKE_HISTORY_KEY),
+      AsyncStorage.getItem(getOwnerStorageKey(BAKE_KEY, owner)),
+      AsyncStorage.getItem(slotKey),
+    ]);
+    const scoped: BakeHistoryItem[] = scopedRaw === null ? [] : JSON.parse(scopedRaw);
+    const flat = safeParse<BakeHistoryItem[]>(flatRaw, [], Array.isArray);
+    if (!Array.isArray(scoped)) {
+      throw new Error("Bake History storage is invalid.");
+    }
+    const slots = parseRunnerSlotIds(slotRaw);
+    const active = safeParse<ActiveBake[]>(activeRaw, [], Array.isArray);
+    const scopedMatches = scoped.filter(item => item?.id === bakeId);
+    const flatMatches = flat.filter(item => item?.id === bakeId);
+    if (scopedMatches.length > 1 || flatMatches.length > 1) {
+      throw new Error("Duplicate History records prevent bake review.");
+    }
+    const candidate = scopedMatches[0] ?? flatMatches[0];
+    if (!candidate) throw new Error(`Bake ${bakeId} was not found in archived history.`);
+    if (candidate.userId !== owner || (flatMatches[0] && flatMatches[0].userId !== owner) ||
+        active.some(item => item.id === bakeId && item.userId !== owner)) {
+      throw new Error("Bake owner does not match the current workspace.");
+    }
+    if (!Array.isArray(candidate.phases) || !candidate.phases.length ||
+        !candidate.phases.every(phase => !!phase.completedAt) ||
+        (candidate.status !== undefined && candidate.status !== "completed" && candidate.status !== "post_mortem")) {
+      throw new Error("Only a completed History bake can be reviewed.");
+    }
+    const updated: BakeHistoryItem = {
+      ...candidate,
+      status: candidate.status ?? "completed",
+      outcome,
+      reviewStatus: "reviewed",
+      reviewSyncPending: owner !== "anonymous",
+    };
+    const nextScoped = scopedMatches[0]
+      ? scoped.map(item => item.id === bakeId ? updated : item)
+      : [updated, ...scoped];
+    await assertWorkspaceOperationCurrent(context);
+    await AsyncStorage.setItem(historyKey, JSON.stringify(nextScoped));
+    const verifiedRaw = await AsyncStorage.getItem(historyKey);
+    const verified: BakeHistoryItem[] = verifiedRaw === null ? [] : JSON.parse(verifiedRaw);
+    if (!Array.isArray(verified) || verified.filter(item => item?.id === bakeId).length !== 1 ||
+        JSON.stringify(verified.find(item => item?.id === bakeId)) !== JSON.stringify(updated)) {
+      throw new Error("Reviewed bake History write could not be verified.");
+    }
 
-            console.log("[BAKE_NOTES_TRACE]", {
-                stage: "STORAGE_READ",
-                source: "owner_history",
-                storageKey: bakeHistoryKey,
-                bakeIds: history.map(h => h.id),
-                notesDetails: history.map(h => ({ id: h.id, notesPresent: typeof h.notes === "string" && h.notes.length > 0, notesLength: h.notes?.length ?? 0 })),
-                owner,
-            });
-            console.log("[BAKE_NOTES_TRACE]", {
-                stage: "STORAGE_READ",
-                source: "flat_history",
-                storageKey: flatHistoryKey,
-                bakeIds: flatHistory.map(h => h.id),
-                notesDetails: flatHistory.map(h => ({ id: h.id, notesPresent: typeof h.notes === "string" && h.notes.length > 0, notesLength: h.notes?.length ?? 0 })),
-                owner,
-            });
-            console.log("[BAKE_NOTES_TRACE]", {
-                stage: "STORAGE_READ",
-                source: "owner_active",
-                storageKey: bakeKey,
-                bakeIds: activeBakes.map(b => b.id),
-                notesDetails: activeBakes.map(b => ({ id: b.id, notesPresent: typeof b.notes === "string" && b.notes.length > 0, notesLength: b.notes?.length ?? 0 })),
-                owner,
-            });
+    if (slots?.includes(bakeId)) {
+      const nextSlots: RunnerSlotIds = slots.map(id => id === bakeId ? null : id) as RunnerSlotIds;
+      await AsyncStorage.setItem(slotKey, JSON.stringify(nextSlots));
+    }
+    if (flatMatches[0]) {
+      try {
+        await AsyncStorage.setItem(BAKE_HISTORY_KEY, JSON.stringify(
+          flat.map(item => item.id === bakeId ? updated : item)
+        ));
+      } catch (error) {
+        // The verified owner-scoped record is canonical; the flat History cache can refresh later.
+        console.warn("[recipeStorage] Flat bake History cache update failed", error);
+      }
+    }
+  });
 
-            const index = history.findIndex(h => h.id === bakeId);
-            const flatIndex = flatHistory.findIndex(h => h.id === bakeId);
-            const activeIndex = activeBakes.findIndex(b => b.id === bakeId);
-            const candidate = index !== -1 ? history[index] : flatIndex !== -1 ? flatHistory[flatIndex] : null;
+  if (owner !== "anonymous") {
+    void syncPendingBakeReviews().catch(error =>
+      console.warn("[recipeStorage] Reviewed bake sync deferred", error)
+    );
+  }
+}
 
-            console.log("[BAKE_NOTES_TRACE]", {
-                stage: "STORAGE_MERGE",
-                bakeId,
-                ownerHistoryFound: index !== -1,
-                ownerHistoryNotesPresent: typeof history[index]?.notes === "string" && history[index].notes.length > 0,
-                ownerHistoryNotesLength: typeof history[index]?.notes === "string" ? history[index].notes.length : 0,
-                flatHistoryFound: flatIndex !== -1,
-                flatHistoryNotesPresent: typeof flatHistory[flatIndex]?.notes === "string" && flatHistory[flatIndex].notes.length > 0,
-                flatHistoryNotesLength: typeof flatHistory[flatIndex]?.notes === "string" ? flatHistory[flatIndex].notes.length : 0,
-                activeBakeFound: activeIndex !== -1,
-                activeNotesPresent: typeof activeBakes[activeIndex]?.notes === "string" && activeBakes[activeIndex].notes.length > 0,
-                activeNotesLength: typeof activeBakes[activeIndex]?.notes === "string" ? activeBakes[activeIndex].notes.length : 0,
-                duplicateAcrossSources: [index, flatIndex, activeIndex].filter(i => i !== -1).length > 1,
-                selectedSource: index !== -1 ? "owner_history" : flatIndex !== -1 ? "flat_history" : activeIndex !== -1 ? "owner_active" : "none",
-                selectedNotesPresent: typeof candidate?.notes === "string" && candidate.notes.length > 0,
-                selectedNotesLength: typeof candidate?.notes === "string" ? candidate.notes.length : 0,
-            });
-            if (!candidate) throw new Error(`Bake ${bakeId} was not found in archived history.`);
-            if (candidate.userId !== owner) throw new Error("Bake owner does not match the current workspace.");
-            if (flatIndex !== -1 && flatHistory[flatIndex].userId !== owner) {
-                throw new Error("Flat bake owner does not match the current workspace.");
-            }
-            if (activeIndex !== -1 && activeBakes[activeIndex].userId !== owner) {
-                throw new Error("Active bake owner does not match the current workspace.");
-            }
+const reviewSyncInFlight = new Map<string, Promise<void>>();
 
-            const updatedBake: BakeHistoryItem = { ...candidate, outcome, reviewStatus: 'reviewed' } as BakeHistoryItem;
-            const deviceId = await getDeviceId();
-            if (owner !== "anonymous") {
-                const remote = (await api.history.bakes.list(deviceId, owner)).find(b => b.id === bakeId);
-                if (!remote || remote.userId !== owner) {
-                    throw new Error("Bake is not available for review in the current account.");
-                }
-                const saved = await api.history.bakes.upsert({
-                    ...remote,
-                    outcome,
-                    deviceId: remote.deviceId,
-                    userId: owner,
-                    yield_value: remote.yield_value,
-                    savedAt: remote.savedAt,
-                    completedAt: remote.completedAt,
-                    inProgress: false,
-                } as any);
-                if (saved.id !== bakeId || saved.savedAt !== remote.savedAt ||
-                    saved.completedAt !== remote.completedAt || !saved.outcome ||
-                    (["crumbScore", "crustScore", "flavorScore", "overallScore", "defects", "reflectionNotes"] as const)
-                        .some(key => JSON.stringify((saved.outcome as any)[key]) !== JSON.stringify((outcome as any)[key]))) {
-                    throw new Error("Review outcome was not verified after cloud save.");
-                }
-            }
-
-            if (flatIndex !== -1) {
-                flatHistory[flatIndex] = updatedBake;
-                await AsyncStorage.setItem(flatHistoryKey, JSON.stringify(flatHistory));
-            }
-            if (index !== -1) {
-                history[index] = updatedBake;
-                await AsyncStorage.setItem(bakeHistoryKey, JSON.stringify(history));
-            }
-            const slotKey = getOwnerStorageKey(BAKE_SLOTS_KEY, owner);
-            const slots = parseRunnerSlotIds(await AsyncStorage.getItem(slotKey));
-            if (slots?.includes(bakeId)) {
-                const next: RunnerSlotIds = slots.map(id => id === bakeId ? null : id) as RunnerSlotIds;
-                await AsyncStorage.setItem(slotKey, JSON.stringify(next));
-            }
-        } catch (e) {
-            console.error("[recipeStorage] updateBakeOutcomeInHistory failed", e);
-            throw e;
-        }
-    });
+/** Retries reviewed owner-scoped History records without blocking local review or slot release. */
+export async function syncPendingBakeReviews(): Promise<void> {
+  const context = await getWorkspaceIdentity();
+  if (context.owner === "anonymous") return;
+  const historyKey = getOwnerStorageKey(BAKE_HISTORY_KEY, context.owner);
+  const raw = await AsyncStorage.getItem(historyKey);
+  const history: BakeHistoryItem[] = raw === null ? [] : JSON.parse(raw);
+  if (!Array.isArray(history)) throw new Error("Bake History storage is invalid.");
+  for (const item of history) {
+    if (item?.userId !== context.owner || item.reviewStatus !== "reviewed" ||
+        !item.reviewSyncPending || !item.outcome) continue;
+    const key = `${context.generation}:${context.owner}:${item.id}`;
+    let task = reviewSyncInFlight.get(key);
+    if (!task) {
+      task = (async () => {
+        await assertWorkspaceOperationCurrent(context);
+        const currentRaw = await AsyncStorage.getItem(historyKey);
+        const current: BakeHistoryItem[] = currentRaw === null ? [] : JSON.parse(currentRaw);
+        if (!Array.isArray(current)) throw new Error("Bake History storage is invalid.");
+        const latest = current.find(record => record?.id === item.id);
+        if (!latest || latest.userId !== context.owner || latest.reviewStatus !== "reviewed" ||
+            !latest.reviewSyncPending) return;
+        let synced = false;
+        await archiveBakeWithDiagnostics(latest, {
+          reportSyncStart: () => {},
+          reportSyncSuccess: () => { synced = true; },
+          reportSyncFailure: () => {},
+        });
+        if (!synced) return;
+        await storageMutex.run(async () => {
+          await assertWorkspaceOperationCurrent(context);
+          const storedRaw = await AsyncStorage.getItem(historyKey);
+          const stored: BakeHistoryItem[] = storedRaw === null ? [] : JSON.parse(storedRaw);
+          if (!Array.isArray(stored)) throw new Error("Bake History storage is invalid.");
+          const index = stored.findIndex(record => record?.id === item.id);
+          if (index < 0 || JSON.stringify(stored[index]) !== JSON.stringify(latest)) return;
+          stored[index] = { ...stored[index], reviewSyncPending: false };
+          await AsyncStorage.setItem(historyKey, JSON.stringify(stored));
+        });
+      })();
+      reviewSyncInFlight.set(key, task);
+    }
+    try {
+      await task;
+    } finally {
+      if (reviewSyncInFlight.get(key) === task) reviewSyncInFlight.delete(key);
+    }
+  }
 }

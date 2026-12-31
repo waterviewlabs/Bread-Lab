@@ -781,7 +781,10 @@ export default function HistoryScreen() {
         (b) => !supabaseBakeIds.has(b.id) && !deletedBakeIds.has(b.id) && isOwnerMatch(b)
       );
       const mergedBakes = [
-        ...apiMapped.filter((b) => !deletedBakeIds.has(b.id)),
+        ...apiMapped.filter((b) => !deletedBakeIds.has(b.id)).map(remote => {
+          const local = localBakes.find(b => b.id === remote.id && isOwnerMatch(b, token));
+          return (local as any)?.reviewStatus === "reviewed" ? { ...remote, ...local } : remote;
+        }),
         ...localOnlyBakes,
       ].filter(isBakeEligibleForHistory).sort((a, b) => {
         return bakeHistoryTimestamp(b) - bakeHistoryTimestamp(a);

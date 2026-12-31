@@ -272,6 +272,8 @@ export interface BakeHistoryItem extends Omit<ActiveBake, 'status'> {
   status: 'completed' | 'post_mortem';
   /** Review state is explicit for new records; legacy records infer it from outcome. */
   reviewStatus?: 'awaiting_review' | 'reviewed';
+  /** Local review is durable; a true value retries account sync until acknowledged. */
+  reviewSyncPending?: boolean;
 }
 
 /** Completion controls History placement; savedAt is the legacy fallback only. */
