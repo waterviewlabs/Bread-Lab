@@ -1,0 +1,290 @@
+# Research & Initiative Status: Portable Recipe Import & Share Acquisition (Issue #65)
+
+> [!NOTE]
+> **Executive Summary & Scope**:
+> This comprehensive working document tracks all investigation, contract design, normalization implementation, web extraction, security boundaries, and Baker Review UI testing completed during the ongoing Issue #65 initiative (Steps 3 through 8C).
+>
+> It covers the full lifecycle of acquiring, validating, normalizing, extracting, reviewing, persisting, verifying, and cleaning up portable sourdough recipe documents without transcription, data corruption, or privacy risks.
+
+---
+
+## 1. Initiative Overview & Architecture
+
+The objective of Issue #65 is to enable bakers to easily acquire recipes into Bread Lab from external sources (webpages, emails, Reddit posts, text selections) without manual transcription, while maintaining 100% semantic fidelity and strict baker privacy.
+
+The overall initiative architecture consists of a 4-tier pipeline:
+
+$$\text{Shared Content (URL/Text)} \xrightarrow{\text{Acquisition \& Extraction}} \text{Portable Recipe (v1.0)} \xrightarrow{\text{Validate \& Normalize}} \text{Upsert Body} \xrightarrow{\text{api.recipes.upsert()}} \text{Supabase DB}$$
+
+```
+┌────────────────────────────────────────────────────────┐
+│ 1. Platform & Acquisition Layer (Android Share Intent) │
+│ - Action: android.intent.action.SEND                   │
+│ - Transient JS memory payload only                     │
+└──────────────────────────┬─────────────────────────────┘
+                           │ URL / Text
+                           ▼
+┌────────────────────────────────────────────────────────┐
+│ 2. Web Acquisition & Recipe Extractor                  │
+│ - Schema.org JSON-LD @type: "Recipe" Extractor         │
+│ - Sanitizes tracking/session tokens from URLs          │
+│ - Produces candidate PortableRecipe (schemaVersion 1.0)│
+└──────────────────────────┬─────────────────────────────┘
+                           │ Candidate PortableRecipe
+                           ▼
+┌────────────────────────────────────────────────────────┐
+│ 3. Baker Review & Correction Screen (UI Gate)          │
+│ - Baker inspects title, yield, ingredients, steps      │
+│ - Baker confirms "Save to Bread Lab"                   │
+└──────────────────────────┬─────────────────────────────┘
+                           │ Approved PortableRecipe
+                           ▼
+┌────────────────────────────────────────────────────────┐
+│ 4. Validation, Normalization, & Persistence Layer      │
+│ - validatePortableRecipe()                             │
+│ - normalizePortableRecipe()                            │
+│ - api.recipes.upsert()                                 │
+└──────────────────────────┬─────────────────────────────┘
+```
+
+---
+
+## 2. Step-by-Step Initiative Findings & Accomplishments
+
+### **Step 3: Manual Persistence Round Trip Experiment**
+* **Goal**: Prove that the existing `api.recipes.upsert()` pipeline can accept, store, and retrieve the current-format **Cran-Ban Cinnamon Rolls** recipe (`C:\Users\LRLNH\Downloads\Cran-Ban_Cinnamon_Rolls.recipe_data.json`) without semantic loss.
+* **Findings**:
+  * Executed a manual persistence test against Supabase PostgreSQL using `api.recipes.upsert()`.
+  * Verified that Supabase JSONB storage (`recipe_data`) and `rowToApiRecipe()` reconstruct the rich structured recipe without semantic loss or schema changes.
+  * Confirmed all 7 phases, 20 ingredient lines, and 24 instruction lines survived intact with exact CheckableLine UUIDs, text, and sequence.
+  * Verified legacy `recipes.phases` column is automatically flattened to newline-separated text for backward compatibility (`"600 g bread flour\n120 g ripe..."`).
+
+---
+
+### **Step 4: Portable Recipe Import Contract Specification**
+* **Goal**: Establish a small, durable contract for portable Bread Lab recipe documents (`schemaVersion: "1.0"`).
+* **Field Classification Matrix**:
+
+| Attribute | Classification | Handling & Rationale |
+| :--- | :--- | :--- |
+| **`schemaVersion`** | Portable Metadata | Document format specification version (e.g. `"1.0"`). |
+| **`name`** | Portable Content | Core recipe title. |
+| **`overview`** | Portable Content | Short description / baker's notes. |
+| **`yieldValue`** | Portable Content | Human-readable yield string (e.g. `"12"`). |
+| **`versionLabel`** | Portable Metadata | Culinary revision (e.g. `"v1.0"`, `"Batch 3"`). |
+| **`parentRecipeId`** | Application State | Non-portable lineage pointer; set to `null` on import. |
+| **`phases` (keys & names)** | Portable Content | Array of phase objects matching canonical `PHASE_DEFINITIONS`. |
+| **`ingredients` / `instructions`** | Portable Content | Array of CheckableLine objects (`text`, `is_checked`, `sort_order`). |
+| **CheckableLine `id`** | Generated on Import | Local React list key (`ing-xxx`, `ins-yyy`); regenerated on import to prevent key collisions. |
+| **Recipe Database `id`** | Generated on Import | Primary key generated by receiving app (e.g. `uuid.v4()`). |
+| **`deviceId` / `userId`** | Generated on Import | Supplied by recipient's device and session context. |
+| **`total_flour_g` / `hydration_pct`** | Derived Data | Calculated by `calculateRecipeMetrics(phases)`. |
+| **`yield_value`** | Derived Data | Parsed integer from `yieldValue` string (`parseInt`). |
+| **Legacy `phases` (SQL)** | Persistence-Only | Flattened string column generated by `flattenPhasesForLegacy()`. |
+| **`isArchived`** | Application State | Set to `false` for newly imported active recipes. |
+
+---
+
+### **Step 5: Pure Validation & Normalization Layer**
+* **Goal**: Implement pure, testable validation and normalization functions in `artifacts/sourdough/lib/recipeImport.ts`.
+* **Implementation Details**:
+  1. **`validatePortableRecipe(doc)`**:
+     * **Hard Failures**: Missing/non-string `schemaVersion` ($\neq$ `"1.0"`), missing/empty title, missing/empty `phases` array, unknown phase `key`s (not in `PHASE_DEFINITIONS`, `PHASE_KEY_ALIASES`, or `UNCLASSIFIED_STAGING_KEY`), malformed ingredient or instruction lines.
+     * **Soft Tolerances**: Missing `overview` (soft-defaulted to `null`), missing/empty/non-numeric `yieldValue` (soft-defaulted to `"1"`), custom phase `name`s (preserved if `key` is valid), extra top-level JSON fields (allowed/ignored).
+  2. **`normalizePortableRecipe(doc, runtimeOptions)`**:
+     * Creates a fresh payload for `api.recipes.upsert()` without mutating the input document.
+     * Preserves explicit phase order from document without re-sorting.
+     * Preserves custom `phase.name` if supplied; defaults to `PHASE_DEFINITIONS` name if omitted.
+     * Generates fresh local CheckableLine IDs (`ing-xxx`, `ins-yyy`) while preserving line `text`, `sort_order`, and `is_checked` state.
+     * Delegates metric calculations directly to `calculateRecipeMetrics()` (`total_flour_g: 683`, `hydration_pct: 166`).
+     * Attaches runtime options (`id`, `deviceId`, `userId`).
+  3. **`parseYieldValue(rawYield)`**:
+     * Parses yield input into integer `yield_value`, safely defaulting missing or non-numeric yields to `"1"` (`yield_value = 1`) to prevent `NaN`.
+* **Unit Test Coverage**: Created `artifacts/sourdough/lib/__tests__/recipeImport.test.ts` (14 unit tests covering Golden Fixture Normalization, Phase Ordering, Custom Names, Yield Safety, and Hard Validation Failures).
+
+---
+
+### **Step 6: End-to-End Import Proof**
+* **Goal**: Prove that a portable recipe passes through the new validation/normalization boundary, persists via `api.recipes.upsert()`, reads back through `api.recipes.list()`, verifies semantically against the portable document, and cleans up cleanly.
+* **Test Suite**: Implemented [`artifacts/sourdough/lib/__tests__/recipeImportE2E.test.ts`](file:///E:/Bread-Lab/artifacts/sourdough/lib/__tests__/recipeImportE2E.test.ts).
+* **Read/Write/Delete Boundary**:
+  * **Write Path**: `api.recipes.upsert(normalizedPayload)`
+  * **Read-Back Path**: `api.recipes.list(deviceId)` + `rowToApiRecipe()`
+  * **Delete Path**: `api.recipes.delete(testRecipeId, testDeviceId)` inside a guaranteed `finally` block.
+* **Verification Results**:
+  * 100% semantic match on title, overview, yield, 7 phases in exact sequence, 20 ingredient lines, and 24 instruction lines.
+  * Verified numeric `total_flour_g: 683` and numeric `hydration_pct: 166`.
+  * Confirmed clean cleanup via `api.recipes.delete()`.
+
+---
+
+### **Step 7: Share-to-Bread-Lab Acquisition & Privacy Architecture**
+* **Goal**: Investigate Android Share Intent capabilities (`ACTION_SEND`), PII threat models, transient data lifecycles, and URL token sanitization rules.
+* **Dual Safety Principles**:
+  1. *"Never silently save a bad extraction."* — Every acquired recipe MUST pass through an interactive Baker Review Screen before database persistence.
+  2. *"Never silently retain or transmit arbitrary shared content."* — Shared text and raw intent payloads live strictly in volatile memory and are NEVER written to disk, sent to Supabase, or transmitted to third-party AI/analytics services.
+* **Android OS Metadata Guarantee & Caller Context Rule**:
+  * Android does not inject Google account, device identifier, phone number, or other system identity fields into the documented `ACTION_SEND` payload extras. Any content in those extras is supplied by the sending application.
+  * Separately available caller/package context (such as `getCallingActivity()` or `getCallingPackage()`), where exposed by Android, must be treated as transport metadata only and must never be used as baker identity or recipe provenance.
+* **Conservative 3-Tier Data Lifecycle**:
+  * **Tier 1: Transient Acquisition Payload**: Volatile JS memory only; purged immediately on extraction or cancellation.
+  * **Tier 2: Staged Review Data**: In-memory candidate `PortableRecipe` on the Baker Review Screen.
+  * **Tier 3: Persisted Recipe Data**: `ApiRecipe` written to Supabase via `api.recipes.upsert()` ONLY after explicit baker confirmation.
+* **URL Privacy & Token Sanitization Rules**:
+  * Mandates stripping tracking parameters (`utm_*`, `fbclid`, `gclid`, `ref`), session/auth tokens (`access_token`, `auth`, `token`, `session_id`), and hash fragments before fetching or storing `sourceUrl`.
+* **Community Attribution PII Minimization**:
+  * Attribution is derived strictly from an explicitly supplied display handle (e.g. sourdough starter name: *"Bubbles by Baker Dave"*).
+  * Prohibits auto-deriving attribution from Android accounts, emails, device IDs, or email sender headers.
+
+---
+
+### **Step 8A: Platform Share Intent Reception Proof**
+* **Goal**: Prove that Bread Lab can receive Android `ACTION_SEND` text/URL content into volatile React state without writing to disk or fetching network content.
+* **Implementation Details**:
+  1. Added `android.intentFilters` in `app.config.js` and synchronized `android/app/src/main/AndroidManifest.xml` for `android.intent.action.SEND` (`text/plain`).
+  2. Created `transientSharePayload.ts` and `useTransientShareIntent.ts` managing volatile `TransientSharePayload` state.
+  3. Created `TransientShareBanner.tsx` on the Recipe screen rendering raw payload snippet, sanitized URL, and "Dismiss" / "Review & Import" actions.
+* **Unit Tests**: Created `transientSharePayload.test.ts` verifying text/URL reception, parameter stripping, state clearing (`null`), and zero network calls.
+
+---
+
+### **Step 8B: Web Recipe Extraction Investigation & Proof**
+* **Goal**: Extract candidate recipes (`PortableRecipe`) from external shared web content with strict semantic honesty and network security boundaries.
+* **Implementation Details**:
+  1. **Pure Extractor (`sourdough/lib/recipeExtractor.ts`)**:
+     * Parses Schema.org `Recipe` JSON-LD (`@type: "Recipe"`, `HowToStep`, `HowToSection`), Microdata, and structured plain-text selections.
+     * Groups unphased lines under `key: "unclassified_import_staging"` to avoid fake phase precision. `PHASE_DEFINITIONS` remains 100% pure culinary vocabulary.
+     * Returns `ExtractionResult` (`single_candidate`, `multiple_candidates`, `no_candidate`). Multiple candidates return explicit ambiguity rather than guessing.
+  2. **Secure Web Acquisition (`sourdough/lib/webAcquisition.ts`)**:
+     * Enforces pre-fetch URL parameter sanitization, HTTPS scheme restrictions, pre-fetch private/loopback IP filtering (`127.0.0.1`, `10.x`, `172.16-31.x`, `192.168.x`), 8-second timeouts via `AbortController`, 2 MB size caps, and `credentials: 'omit'`.
+     * Explicitly documents JS `fetch` runtime limitations regarding post-redirect IP resolution.
+* **Unit Tests**: Created `recipeExtractor.test.ts` and `webAcquisition.test.ts`.
+
+---
+
+### **Step 8C: Baker Review Screen & Persistence Flow**
+* **Goal**: Establish a specialized Baker Review Boundary where unverified candidates are reviewed, unclassified content is assigned to canonical phases, validated, and explicitly confirmed before persistence.
+* **Implementation Details**:
+  1. **Specialized Review Shell (`sourdough/components/recipe/BakerReviewModal.tsx`)**:
+     * Displays "Baker Review (Unverified Import)" header, "Unverified Draft" badge, and transient source URL provenance without polluting recipe `overview` or `versionLabel` culinary fields.
+     * Renders candidate selector tabs when `status === "multiple_candidates"`.
+     * Highlights `unclassified_import_staging` in amber with a **"Classify into Canonical Phase"** button invoking `PhasePickerModal`. Re-classifying lines moves them into canonical phases and removes the staging bucket once empty.
+  2. **Explicit Lifecycle State Clearing**:
+     * Tapping "Cancel" or "Discard" purges **BOTH** `TransientSharePayload` and `StagedRecipeReview` from JS memory.
+  3. **Strict Persistence Boundary (`sourdough/app/(tabs)/recipe.tsx`)**:
+     * Enforces `validatePortableRecipe()` $\rightarrow$ `normalizePortableRecipe()` $\rightarrow$ `api.recipes.upsert()`. Zero automatic persistence is permitted.
+* **Unit Tests**: Created `BakerReviewModal.test.tsx`.
+
+---
+
+### **Step 8D: Candidate Review — Maestro Proof of Life & Phase Removal Preservation**
+* **Goal**: Establish a deterministic, isolated E2E proof of life for the Candidate Review interaction using Maestro, and verify that removing a canonical phase during review preserves its content by transferring ingredients and instructions into `"Unassigned Material"`.
+* **Implementation Details**:
+  1. **Deterministic Test Candidate Fixture (`sourdough/constants/testCandidateFixture.ts`)**:
+     * Created `DETERMINISTIC_TEST_CANDIDATE` containing 2 canonical phases (`levain`, `main_dough`) and 1 unassigned phase (`UNCLASSIFIED_STAGING_KEY` / `"Unassigned Material"`).
+     * 100% in-memory; zero network, web extraction, `ACTION_SEND`, or database persistence dependencies.
+  2. **Phase Removal Preservation Boundary (`sourdough/components/recipe/BakerReviewModal.tsx`)**:
+     * Updated `handleRemovePhase(phaseKey)` so that removing a canonical phase transfers **both** its `ingredients` AND `instructions` into `UNCLASSIFIED_STAGING_KEY` ("Unassigned Material") rather than deleting them.
+  3. **Active Screen Prop Wiring & Authoritative Loader (`sourdough/components/lab/labHub.tsx` & `sourdough/components/recipe/RecipeBuilderListView.tsx`)**:
+     * Wired `handleLoadTestCandidateFixture` and `<BakerReviewModal>` into `<LabHub>`, rendering an amber `Test Candidate` button (`testID="load-test-candidate-btn"`).
+  4. **Fast RNTL / Jest Unit Test (`sourdough/components/recipe/__tests__/BakerReviewModal.test.tsx`)**:
+     * Added test 6 verifying ingredient + instruction transfer upon phase removal.
+  5. **Maestro E2E Proof Flow (`maestro/flows/candidate_review_proof_of_life.yaml`)**:
+     * Constructed an 18-step E2E flow using `scrollUntilVisible` to navigate top-to-bottom, remove `Main Dough Mix`, and verify both transferred ingredient (`"800g unbleached bread flour"`) and instruction (`"Autolyse flour and water for 45 minutes."`) appear under `"Unassigned Material"`.
+* **Verification Results**:
+  * 15/15 Jest test suites (111/111 tests) passed 100%.
+  * Maestro E2E flow passed 18/18 steps 100% on Pixel 9 Pro (Exit code: 0).
+
+
+---
+
+## 3. Test Verification Summary
+
+### Automated Jest Unit & Integration Test Suite
+All 15 Jest test suites (111 unit/integration tests) pass 100%:
+
+```text
+PASS  components/bench/__tests__/ActiveBakeSection.test.tsx (7.977 s)
+PASS  components/recipe/__tests__/PhaseCard.test.tsx (7.252 s)
+PASS  components/recipe/__tests__/RecipePickerModal.test.tsx (5.805 s)
+PASS  components/recipe/__tests__/BakerReviewModal.test.tsx (5.974 s)
+PASS  lib/__tests__/recipeImportE2E.test.ts (6.183 s)
+PASS  hooks/__tests__/useBulkFermentTimer.test.ts
+PASS  hooks/__tests__/useActiveBakeTimer.test.ts
+PASS  lib/__tests__/recipeExtractor.test.ts
+PASS  lib/__tests__/webAcquisition.test.ts
+PASS  lib/__tests__/transientSharePayload.test.ts
+PASS  lib/__tests__/recipeImport.test.ts
+PASS  lib/__tests__/bulkFermentEngine.test.ts
+PASS  lib/__tests__/recipeMigration.test.ts
+PASS  lib/__tests__/recipeUtils.test.ts
+PASS  lib/__tests__/validationHarness.test.ts
+
+Test Suites: 15 passed, 15 total
+Tests:       111 passed, 111 total
+Snapshots:   0 total
+Time:        9.466 s
+Ran all test suites.
+```
+
+### Maestro E2E Flow Execution (Pixel 9 Pro)
+Executed `maestro test maestro/flows/candidate_review_proof_of_life.yaml`:
+
+```text
+Running on Pixel_9_Pro
+
+  > Flow: candidate_review_proof_of_life
+
+    [PASS]   Run flow when "Baker Review (Unverified Import)" is visible
+    [PASS]   Tap on id: load-test-candidate-btn
+    [PASS]   Wait for animation to end
+    [PASS]   Assert that id: baker-review-modal is visible
+    [PASS]   Assert that "Baker Review (Unverified Import)" is visible
+    [PASS]   Assert that "San Francisco Sourdough Test Fixture" is visible
+    [PASS]   Assert that "Main Dough Mix" is visible
+    [PASS]   Take screenshot candidate_initial
+    [PASS]   Scrolling DOWN until "Unassigned Material" is visible
+    [PASS]   Assert that "Unassigned Material" is visible
+    [PASS]   Scrolling UP until id: remove-phase-main_dough is visible
+    [PASS]   Tap on id: remove-phase-main_dough
+    [PASS]   Wait for animation to end
+    [PASS]   Assert that "Main Dough Mix" is not visible
+    [PASS]   Scrolling DOWN until "800g unbleached bread flour" is visible
+    [PASS]   Assert that "800g unbleached bread flour" is visible
+    [PASS]   Scrolling DOWN until "Autolyse flour and water for 45 minutes." is visible
+    [PASS]   Assert that "Autolyse flour and water for 45 minutes." is visible
+    [PASS]   Take screenshot candidate_phase_removed
+```
+**Status**: 100% PASSED (Exit code: 0).
+
+
+---
+
+### **Issue 65B: Platform-Specific Acquisition Experiments & Defensible Boundaries**
+
+#### **Defensible Boundary Principle**:
+Bread Lab accepts whatever payload the Android Sharesheet delivers at the `ACTION_SEND` boundary without making source-specific assumptions. We do not need to know where a payload originated. We evaluate whether the supplied resource is actually acquirable through subsequent HTTP acquisition.
+
+#### **Source-Specific Findings**:
+
+1. **ChatGPT Android Share & Acquisition**:
+   * **Android Sharesheet Behavior**: Delivers a `text/plain` `ACTION_SEND` intent containing a `https://chatgpt.com/s/<id>` URL in `EXTRA_TEXT` and `clipData`. No conversation or recipe text is transferred directly in the intent payload.
+   * **Web Acquisition Capability**: An unauthenticated HTTP `GET` to the `chatgpt.com/s/<id>` URL returns `200 OK` with ~546 KB HTML. The complete Markdown document of the conversation (including title, yield, metrics, ingredients, and instructions) is embedded intact inside server state script tags (`window.__reactRouterContext`).
+   * **Extraction Status**: `extractChatGPTMarkdown()` in [`recipeExtractor.ts`](file:///E:/Bread-Lab/artifacts/sourdough/lib/recipeExtractor.ts) recovers 100% of the exact conversation Markdown document without inventing or normalizing recipe structure.
+
+2. **Reddit Android Share & Resolution**:
+   * **Android Sharesheet Behavior**: Delivers a `text/plain` `ACTION_SEND` intent containing a `/r/Sourdough/s/<id>` URL in `EXTRA_TEXT`.
+   * **Web Acquisition Capability**: Unauthenticated HTTP requests resolve to the canonical post/comment path (`/comments/...`), but return an anti-bot JavaScript challenge shell (`js_challenge="1"` / `403` on `.json` endpoints) rather than rendered HTML content. Standard HTTP `fetch` cannot extract recipe text without browser execution or API credentials.
+
+3. **Google Gemini Android Share Behavior & Boundary**:
+   * **Concise Finding**: Gemini's Android sharesheet delivers a `text/plain` `ACTION_SEND` containing only a `share.gemini.google` URL in both `EXTRA_TEXT` and `ClipData.text`; no conversation or recipe text is transferred. Therefore Gemini enters Bread Lab's acquisition pipeline as URL-based content, and successful extraction depends entirely on the accessibility of the shared URL through the subsequent HTTP acquisition step.
+   * **Web Acquisition Capability**: The URL resolves (`301` $\rightarrow$ `200 OK`) to Google's single-page web app shell (`BardChatUi`), which loads conversation data dynamically via client-side RPC calls (`batchexecute`). Unauthenticated HTTP `GET` retrieves zero recipe text from the static HTML response.
+
+---
+
+## 4. Current Status & Next Steps
+
+* **Current Status**: **Ongoing Initiative — Testing & Validation Phase in Progress**.
+* **Next Steps**:
+  1. Perform real-device testing with Android development builds (`expo run:android` / EAS) receiving live `ACTION_SEND` intents from Chrome, Reddit, and text selections.
+  2. Conduct visual regression testing on `BakerReviewModal` multi-candidate selection, phase reclassification, and explicit save/discard actions.

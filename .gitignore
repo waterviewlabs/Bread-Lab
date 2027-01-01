@@ -64,3 +64,8 @@ Thumbs.db
 # Generated native folders
 **/android/
 **/ios/
+
+# Local documentation drafts and supporting material
+/docs/walkthroughs/
+/docs/architectural/
+/docs/briefs/
