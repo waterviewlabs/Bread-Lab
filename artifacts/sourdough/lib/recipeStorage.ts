@@ -20,6 +20,7 @@ import {
 import { textToCheckableLines, resolveRootMasterId, parseIngredientsForMetrics, detectYeastType, sortRecipePhases } from "@/lib/recipeUtils";
 import { safeParse, storageMutex, getOwnerStorageKey, getWorkspaceGeneration, WorkspaceIdentityError, StaleWorkspaceError } from "@/lib/storageUtils";
 import { isNlaOwner } from "@/lib/nlaBoundary";
+import { initializeBakeCountdowns, recipeCountdownStorageKey } from "@/lib/recipeCountdown";
 
 async function resolveOwner(): Promise<string> {
   let token: string | null = null;
@@ -985,6 +986,13 @@ export async function writeBakeLocal(bake: ActiveBake, slotIndex?: number): Prom
     await assertWorkspaceOperationCurrent(context);
     await AsyncStorage.setItem(bakeKey, JSON.stringify(bakes));
     await AsyncStorage.setItem(slotKey, JSON.stringify(slots));
+    if (idx === -1) {
+      // Recognize every timed instruction at bake creation, including unstarted phases.
+      await AsyncStorage.setItem(
+        recipeCountdownStorageKey(owner, stampedBake.id),
+        JSON.stringify(initializeBakeCountdowns(stampedBake)),
+      );
+    }
   });
 }
 
@@ -1029,6 +1037,15 @@ export async function writeBakesLocal(bakes: ActiveBake[]): Promise<void> {
     for (const item of stampedBakes) placeInFreeSlot(slots, item.id);
     await AsyncStorage.setItem(bakeKey, JSON.stringify(stampedBakes));
     await AsyncStorage.setItem(slotKey, JSON.stringify(slots));
+    const existingIds = new Set(oldActive.map(item => item.id));
+    for (const item of stampedBakes) {
+      if (!existingIds.has(item.id)) {
+        await AsyncStorage.setItem(
+          recipeCountdownStorageKey(owner, item.id),
+          JSON.stringify(initializeBakeCountdowns(item)),
+        );
+      }
+    }
   });
 }
 

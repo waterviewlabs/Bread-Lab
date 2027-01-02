@@ -1,5 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { loadBakeForReview, loadRunnerSlots, writeBakeLocal } from "../recipeStorage";
+import { loadBakeForReview, loadRunnerSlots, writeBakeLocal, writeBakesLocal } from "../recipeStorage";
+import { recipeCountdownStorageKey } from "../recipeCountdown";
 import { BAKE_HISTORY_KEY, BAKE_KEY, BAKE_SLOTS_KEY } from "../recipeTypes";
 import { getOwnerStorageKey } from "../storageUtils";
 
@@ -65,6 +66,23 @@ describe("Runner slot reconciliation with History", () => {
     await writeBakeLocal(next as any, 0);
     expect(JSON.parse((await AsyncStorage.getItem(slotKey))!)).toEqual([next.id, active.id]);
     expect((await loadRunnerSlots([next, active] as any)).map(item => item?.id)).toEqual([next.id, active.id]);
+  });
+
+  it("initializes timed instructions in every phase through both bake creation paths", async () => {
+    const bake = {
+      id: "timed-a", userId: owner, recipeId: "recipe", recipeName: "Loaf", startedAt: 1, status: "active",
+      phases: [
+        { key: "first", name: "First", startedAt: null, completedAt: null, readings: [], ingredients: [], instructions: [{ id: "rest", text: "Rest 30 minutes", is_checked: false, sort_order: 0 }] },
+        { key: "later", name: "Later", startedAt: null, completedAt: null, readings: [], ingredients: [], instructions: [{ id: "proof", text: "Proof 2 hours", is_checked: false, sort_order: 0 }] },
+      ],
+    };
+    await AsyncStorage.setItem(slotKey, JSON.stringify([null, null]));
+    await writeBakeLocal(bake as any, 0);
+    const first = JSON.parse((await AsyncStorage.getItem(recipeCountdownStorageKey(owner, bake.id)))!);
+    expect(Object.keys(first)).toEqual(["rest", "proof"]);
+    await writeBakesLocal([bake as any, { ...bake, id: "timed-b" } as any]);
+    const second = JSON.parse((await AsyncStorage.getItem(recipeCountdownStorageKey(owner, "timed-b")))!);
+    expect(Object.keys(second)).toEqual(["rest", "proof"]);
   });
 
   it("preserves a valid pending History slot and its canonical record", async () => {

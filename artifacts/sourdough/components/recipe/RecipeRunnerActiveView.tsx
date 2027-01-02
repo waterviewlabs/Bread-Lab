@@ -148,7 +148,7 @@ export function RecipeRunnerActiveView({
   const tabBarPad = Platform.OS === "web" ? 84 : 60;
 
   const [showEstimatorModal, setShowEstimatorModal] = useState(false);
-  const countdown = useRecipeCountdown(bake.id, bake.userId ?? "anonymous");
+  const countdown = useRecipeCountdown(bake, bake.userId ?? "anonymous");
 
   return (
     <>
@@ -299,6 +299,9 @@ export function RecipeRunnerActiveView({
                   scaleMultiplier={scaleMultiplier}
                   sessionChecks={sessionChecks}
                   onToggleLineCheck={onToggleLineCheck}
+                  countdowns={countdown.timers}
+                  countdownNow={countdown.now}
+                  onCountdownAction={(instructionId, instructionText, action) => countdown.act(phase.key, instructionId, instructionText, action)}
                 />
               );
             }
@@ -318,6 +321,9 @@ export function RecipeRunnerActiveView({
                   scaleMultiplier={scaleMultiplier}
                   sessionChecks={sessionChecks}
                   onToggleLineCheck={onToggleLineCheck}
+                  countdowns={countdown.timers}
+                  countdownNow={countdown.now}
+                  onCountdownAction={(instructionId, instructionText, action) => countdown.act(phase.key, instructionId, instructionText, action)}
                 />
               );
             }

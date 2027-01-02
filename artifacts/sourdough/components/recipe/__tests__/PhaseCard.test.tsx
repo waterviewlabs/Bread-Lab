@@ -59,4 +59,14 @@ describe('PhaseCard Component Boundary', () => {
       expect(screen.getByText('Fold in 2 eggs and mix for 3 minutes')).toBeTruthy();
     });
   });
+
+  it('renders a timed instruction in an unstarted phase', async () => {
+    const phase: BakePhase = {
+      key: 'proof', name: 'Proof', startedAt: null, completedAt: null, readings: [], ingredients: [],
+      instructions: [{ id: 'rest', text: 'Rest for 30 minutes', is_checked: false, sort_order: 0 }],
+    };
+    const view = await render(<PendingPhaseCard phase={phase} colors={mockColors as any} isNextHighlight={false} isExpanded onToggleExpand={jest.fn()} onStart={jest.fn()} onLayout={jest.fn()} scaleMultiplier={1} sessionChecks={{}} onToggleLineCheck={jest.fn()} onCountdownAction={jest.fn()} />);
+    expect(view.getByText('30:00')).toBeTruthy();
+    expect(view.getByRole('button', { name: 'start timer' })).toBeTruthy();
+  });
 });
