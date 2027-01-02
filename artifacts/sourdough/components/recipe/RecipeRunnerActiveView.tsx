@@ -351,7 +351,7 @@ export function RecipeRunnerActiveView({
                 inoculationPercent={phaseInoculationPercent}
                 sessionChecks={sessionChecks}
                 onToggleLineCheck={onToggleLineCheck}
-                countdown={countdown.timer}
+                countdowns={countdown.timers}
                 countdownNow={countdown.now}
                 onCountdownAction={(instructionId, instructionText, action) => countdown.act(phase.key, instructionId, instructionText, action)}
               />
