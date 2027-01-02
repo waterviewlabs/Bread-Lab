@@ -31,6 +31,7 @@ import type { ActiveBake, BakePhase, BulkEstimatorState } from "@/lib/recipeType
 import { fonts, spacing, radius, typography } from "@/constants/theme";
 import { BulkEstimatorSettingsModal } from "./BulkEstimatorSettingsModal";
 import { PhaseHighlight } from "./PhaseHighlight";
+import { useRecipeCountdown } from "@/hooks/useRecipeCountdown";
 
 interface Props {
   bake: ActiveBake;
@@ -147,6 +148,7 @@ export function RecipeRunnerActiveView({
   const tabBarPad = Platform.OS === "web" ? 84 : 60;
 
   const [showEstimatorModal, setShowEstimatorModal] = useState(false);
+  const countdown = useRecipeCountdown(bake.id, bake.userId ?? "anonymous");
 
   return (
     <>
@@ -349,6 +351,9 @@ export function RecipeRunnerActiveView({
                 inoculationPercent={phaseInoculationPercent}
                 sessionChecks={sessionChecks}
                 onToggleLineCheck={onToggleLineCheck}
+                countdown={countdown.timer}
+                countdownNow={countdown.now}
+                onCountdownAction={(instructionId, instructionText, action) => countdown.act(phase.key, instructionId, instructionText, action)}
               />
               </PhaseHighlight>
             );

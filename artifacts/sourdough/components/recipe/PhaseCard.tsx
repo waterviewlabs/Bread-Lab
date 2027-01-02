@@ -23,6 +23,8 @@ import { useBulkFermentTimer } from "@/hooks/useBulkFermentTimer";
 import { getBulkTargetLabel, getBulkRisePercent } from "@/lib/bulkFermentUtils";
 import { PhaseHighlight } from "@/components/recipe/PhaseHighlight";
 import { ReadingRow } from "@/components/recipe/ReadingRow";
+import { InstructionCountdown } from "@/components/recipe/InstructionCountdown";
+import { createCountdown, parseInstructionDurationMs, type RecipeCountdown } from "@/lib/recipeCountdown";
 import { fonts, spacing, radius, typography } from "@/constants/theme";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -250,6 +252,9 @@ export interface ActivePhaseCardProps {
   inoculationPercent?: 10 | 20 | 30 | null;
   sessionChecks: Record<string, boolean>;
   onToggleLineCheck: (id: string) => void;
+  countdown?: RecipeCountdown | null;
+  countdownNow?: number;
+  onCountdownAction?: (instructionId: string, instructionText: string, action: "start" | "pause" | "resume" | "reset" | "acknowledge") => void;
 }
 
 export function ActivePhaseCard({
@@ -276,6 +281,9 @@ export function ActivePhaseCard({
   inoculationPercent,
   sessionChecks,
   onToggleLineCheck,
+  countdown,
+  countdownNow = Date.now(),
+  onCountdownAction,
 }: ActivePhaseCardProps) {
     const [expandedReadingIndex, setExpandedReadingIndex] = useState<number | null>(null);
     const visibleIngredients = filterEmptyLines(phase.ingredients);
@@ -555,9 +563,21 @@ export function ActivePhaseCard({
           {visibleInstructions.length > 0 && (
             <>
               <Text style={[s.recipeInfoLabel, { marginTop: 12 }]}>Instructions</Text>
-              {visibleInstructions.map(line => (
-                <CheckRow key={line.id} line={line} isChecked={sessionChecks[line.id]} onToggle={() => onToggleLineCheck(line.id)} colors={colors} scaleMultiplier={1} />
-              ))}
+              {visibleInstructions.map(line => {
+                const durationMs = parseInstructionDurationMs(line.text);
+                const belongsHere = countdown?.phaseKey === phase.key && countdown.instructionId === line.id;
+                const anotherActive = countdown && countdown.status !== "ready" && !belongsHere;
+                return <View key={line.id}>
+                  <CheckRow line={line} isChecked={sessionChecks[line.id]} onToggle={() => onToggleLineCheck(line.id)} colors={colors} scaleMultiplier={1} />
+                  {!!durationMs && !anotherActive && onCountdownAction && (
+                    <InstructionCountdown
+                      timer={belongsHere ? countdown! : createCountdown("", phase.key, line.id, durationMs)}
+                      now={countdownNow}
+                      onAction={action => onCountdownAction(line.id, line.text, action)}
+                    />
+                  )}
+                </View>;
+              })}
             </>
           )}
         </View>
